@@ -51,6 +51,12 @@ from .schedule import async_get_next_scheduled_trips
 # TTL sits just under the scan interval so a sibling polling within the same
 # cycle reuses the result, while nothing is ever carried across two cycles.
 # When siblings fall outside the window this simply behaves as it always has.
+#
+# The entry lives in hass.data[DOMAIN] and is not removed on unload. It is a
+# single bounded value, only ever read inside its own TTL, and hass.data[DOMAIN]
+# is already created on setup and left in place, so nothing accumulates. Happy
+# to clear it in async_unload_entry instead if you would rather it were
+# explicit.
 _FEED_CACHE_KEY = "_tripupdates_feed_cache"
 _FEED_CACHE_TTL = max(1, DEFAULT_SCAN_INTERVAL - 5)
 
