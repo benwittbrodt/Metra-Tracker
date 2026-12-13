@@ -87,6 +87,11 @@ Each sensor includes:
 | `direction_id`                                        | int \| null    | GTFS direction_id (when available)                       |
 | `service_id`                                          | string \| null | GTFS service_id (when available)                         |
 | `route_id`                                            | string         | GTFS route_id                                            |
+| `realtime_available`                                  | bool           | `false` while the realtime feed is failing               |
+| `realtime_error`                                      | string \| null | Why the last realtime request failed                     |
+| `realtime_last_success`                               | string \| null | ISO timestamp of the last successful realtime update     |
+
+`is_live` is per train: it can be `false` on a normal day for trains too far out to have predictions. `realtime_available` covers the whole feed; when it is `false`, every train shows the published schedule. Use it to tell a Metra outage apart from a quiet schedule.
 
 ---
 
@@ -111,6 +116,7 @@ It checks `published.txt` periodically to detect schedule updates.
 ## Notes / Troubleshooting
 
 - If you see “no upcoming trains”, it usually means **there are no trips that stop at both selected stops** in the next lookahead window (default 7 days), or the direction/order is reversed.
+- If Metra's realtime feed is down (HTTP errors, timeouts or invalid responses), the sensors keep showing the published schedule with `realtime_available: false`. One message is logged when the feed goes down and another when it recovers.
 - The realtime feed can omit intermediate stops. This is why `schedule.zip` is used to:
   - ensure the trip actually serves your destination
   - compute scheduled arrival times (when realtime doesn’t provide them)

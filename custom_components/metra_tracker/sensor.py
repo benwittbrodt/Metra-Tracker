@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 from google.transit import gtfs_realtime_pb2
 
@@ -90,6 +91,10 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
 
         self._tz = get_time_zone("America/Chicago")
         self._ctx = None  # RouteContext, built lazily
+
+        # Realtime feed health (reported on sensors instead of failing the update)
+        self._realtime_error: str | None = None
+        self._realtime_last_success: datetime | None = None
 
     @property
     def ctx(self):
@@ -183,6 +188,22 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
 
         return realtime
 
+    def _track_realtime_status(self, error: str | None, current_time: datetime) -> None:
+        """Record realtime feed health and log only when it changes."""
+        if error is None:
+            if self._realtime_error is not None:
+                _LOGGER.info("Metra realtime feed recovered; live predictions restored")
+            self._realtime_last_success = current_time
+        elif self._realtime_error is None:
+            _LOGGER.info(
+                "Metra realtime feed unavailable (%s); showing the published "
+                "schedule until it recovers",
+                error,
+            )
+        else:
+            _LOGGER.debug("Metra realtime feed still unavailable: %s", error)
+        self._realtime_error = error
+
     async def _async_update_data(self) -> dict[str, Any]:
         current_time = ha_now(self._tz)
 
@@ -221,8 +242,19 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
                 lookahead_days=7,
             )
 
-            # 2) Realtime overlay
-            realtime_by_trip = await self._fetch_realtime_by_trip(session)
+            # 2) Realtime overlay. If the feed is down, keep the published
+            # schedule and flag the outage rather than failing every sensor.
+            realtime_error: str | None = None
+            try:
+                realtime_by_trip = await self._fetch_realtime_by_trip(session)
+            except Exception as ex:  # noqa: BLE001
+                realtime_by_trip = {}
+                realtime_error = str(ex) or type(ex).__name__
+                # The token is part of the request URL, which some errors echo.
+                if self._api_token:
+                    for secret in {self._api_token, quote(self._api_token, safe="")}:
+                        realtime_error = realtime_error.replace(secret, "***")
+            self._track_realtime_status(realtime_error, current_time)
 
             trains: list[dict[str, Any]] = []
 
@@ -311,6 +343,13 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
                 "trains": trains,
                 "count": len(trains),
                 "last_update": current_time.isoformat(),
+                "realtime_available": realtime_error is None,
+                "realtime_error": realtime_error,
+                "realtime_last_success": (
+                    self._realtime_last_success.isoformat()
+                    if self._realtime_last_success
+                    else None
+                ),
                 "line_name": ctx.route_label,
                 "start_station_name": ctx.stop_display(ctx.origin_stop_id),
                 "end_station_name": ctx.stop_display(ctx.destination_stop_id),
@@ -387,6 +426,15 @@ class MetraTrainSensor(SensorEntity):
 
         base_attrs: dict[str, Any] = {
             "last_update": (self._coordinator.data or {}).get("last_update"),
+            # Feed-wide realtime health; when false, every train shows the
+            # published schedule.
+            "realtime_available": (self._coordinator.data or {}).get(
+                "realtime_available"
+            ),
+            "realtime_error": (self._coordinator.data or {}).get("realtime_error"),
+            "realtime_last_success": (self._coordinator.data or {}).get(
+                "realtime_last_success"
+            ),
             "train_number": self._train_number,
             "departure_station": (self._coordinator.data or {}).get(
                 "start_station_name"
