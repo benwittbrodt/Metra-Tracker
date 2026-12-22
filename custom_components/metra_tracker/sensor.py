@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import datetime, timedelta
 from typing import Any
@@ -36,29 +37,15 @@ from .utils import (
 from .schedule import async_get_next_scheduled_trips
 
 
-# The tripupdates endpoint takes no route parameter: one request returns the
-# whole system and each coordinator filters it afterwards. Since one
-# coordinator is created per config entry, the number of identical requests
-# scaled with the number of entries -- and two entries on one line is the
-# normal setup, not an edge case, because the integration is directional and a
-# commuter adds both "my station -> downtown" and the reverse.
-#
-# The parsed feed is shared between coordinators for the remainder of a cycle.
-# It is the FEED that is cached, not any filtered result: the extraction below
-# depends on each entry's own origin and destination stop ids, which differ
-# between two entries even on the same line.
-#
-# TTL sits just under the scan interval so a sibling polling within the same
-# cycle reuses the result, while nothing is ever carried across two cycles.
-# When siblings fall outside the window this simply behaves as it always has.
-#
-# The entry lives in hass.data[DOMAIN] and is not removed on unload. It is a
-# single bounded value, only ever read inside its own TTL, and hass.data[DOMAIN]
-# is already created on setup and left in place, so nothing accumulates. Happy
-# to clear it in async_unload_entry instead if you would rather it were
-# explicit.
+# One tripupdates request returns every line, so entries share the parsed feed
+# instead of each downloading it. The feed itself is kept, not a filtered
+# result, because each entry looks for its own stops in it. It is kept for a
+# little less than one scan interval, so nothing carries over to the next cycle.
 _FEED_CACHE_KEY = "_tripupdates_feed_cache"
 _FEED_CACHE_TTL = max(1, DEFAULT_SCAN_INTERVAL - 5)
+# Entries set up together poll at almost the same moment. The lock lets the
+# second one wait for the first one's download instead of starting its own.
+_FEED_LOCK = asyncio.Lock()
 
 
 async def async_setup_entry(
@@ -123,24 +110,21 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
         return self._ctx
 
     async def _fetch_tripupdates_feed(self, session):
-        """Return the parsed system-wide tripupdates feed, at most once a cycle.
+        """Return the parsed tripupdates feed, shared by every config entry."""
+        async with _FEED_LOCK:
+            cache = self.hass.data.setdefault(DOMAIN, {})
+            cached = cache.get(_FEED_CACHE_KEY)
+            started = time.monotonic()
+            if cached is not None and started - cached[0] < _FEED_CACHE_TTL:
+                return cached[1]
 
-        Shared across every coordinator in the integration. See the note beside
-        _FEED_CACHE_KEY for why the feed rather than a filtered result is what
-        gets cached.
-        """
-        cache = self.hass.data.setdefault(DOMAIN, {})
-        cached = cache.get(_FEED_CACHE_KEY)
-        if cached is not None and (time.monotonic() - cached[0]) < _FEED_CACHE_TTL:
-            return cached[1]
+            url = f"https://gtfspublic.metrarr.com/gtfs/public/tripupdates?api_token={self._api_token}"
 
-        url = f"https://gtfspublic.metrarr.com/gtfs/public/tripupdates?api_token={self._api_token}"
+            async with session.get(url, timeout=15) as response:
+                if response.status != 200:
+                    raise RuntimeError(f"Realtime request failed HTTP {response.status}")
 
-        async with session.get(url, timeout=15) as response:
-            if response.status != 200:
-                raise RuntimeError(f"Realtime request failed HTTP {response.status}")
-
-            raw_bytes = await response.read()
+                raw_bytes = await response.read()
 
             feed_cls = getattr(gtfs_realtime_pb2, "FeedMessage", None)
             if feed_cls is None:
@@ -151,10 +135,9 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
             feed = feed_cls()  # type: ignore[operator]
             feed.ParseFromString(raw_bytes)
 
-        # Only a successful parse is cached. A failure raises, and the next
-        # coordinator retries rather than inheriting the error.
-        cache[_FEED_CACHE_KEY] = (time.monotonic(), feed)
-        return feed
+            # Only a good download is kept. After a failure the next entry tries again.
+            cache[_FEED_CACHE_KEY] = (started, feed)
+            return feed
 
     async def _fetch_realtime_by_trip(self, session) -> dict[str, dict[str, Any]]:
         """Return realtime predictions indexed by trip_id for our configured route."""
