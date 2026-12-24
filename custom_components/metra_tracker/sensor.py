@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import quote
@@ -37,6 +38,17 @@ from .utils import (
 )
 
 from .schedule import async_get_next_scheduled_trips, async_get_static_index
+
+
+# One tripupdates request returns every line, so entries share the parsed feed
+# instead of each downloading it. The feed itself is kept, not a filtered
+# result, because each entry looks for its own stops in it. It is kept for a
+# little less than one scan interval, so nothing carries over to the next cycle.
+_FEED_CACHE_KEY = "_tripupdates_feed_cache"
+_FEED_CACHE_TTL = max(1, DEFAULT_SCAN_INTERVAL - 5)
+# Entries set up together poll at almost the same moment. The lock lets the
+# second one wait for the first one's download instead of starting its own.
+_FEED_LOCK = asyncio.Lock()
 
 
 async def async_setup_entry(
@@ -122,40 +134,56 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
         """Expose RouteContext to sensors."""
         return self._ctx
 
+    async def _fetch_tripupdates_feed(self, session):
+        """Return the parsed tripupdates feed, shared by every config entry."""
+        async with _FEED_LOCK:
+            cache = self.hass.data.setdefault(DOMAIN, {})
+            cached = cache.get(_FEED_CACHE_KEY)
+            started = time.monotonic()
+            if cached is not None and started - cached[0] < _FEED_CACHE_TTL:
+                return cached[1]
+
+            url = f"https://gtfspublic.metrarr.com/gtfs/public/tripupdates?api_token={self._api_token}"
+
+            try:
+                async with session.get(url, timeout=15) as response:
+                    if response.status != 200:
+                        raise RealtimeFeedError(f"HTTP {response.status}")
+                    raw_bytes = await response.read()
+            except (asyncio.TimeoutError, TimeoutError) as ex:
+                raise RealtimeFeedError("request timed out") from ex
+            except aiohttp.ClientError as ex:
+                # aiohttp messages can include the request URL, which carries the token
+                raise RealtimeFeedError(
+                    self._redact_token(f"{type(ex).__name__}: {ex}")
+                ) from ex
+
+            feed_cls = getattr(gtfs_realtime_pb2, "FeedMessage", None)
+            if feed_cls is None:
+                raise RuntimeError(
+                    "gtfs_realtime_pb2.FeedMessage not found. "
+                    "Install/upgrade gtfs-realtime-bindings."
+                )
+            feed = feed_cls()  # type: ignore[operator]
+            try:
+                feed.ParseFromString(raw_bytes)
+            except DecodeError as ex:
+                raise RealtimeFeedError(
+                    "response was not a valid GTFS-realtime feed"
+                ) from ex
+
+            # Only a good download is kept. After a failure the next entry tries again.
+            cache[_FEED_CACHE_KEY] = (started, feed)
+            return feed
+
     async def _fetch_realtime_by_trip(self, session) -> dict[str, dict[str, Any]]:
         """Return realtime predictions indexed by trip_id for our configured route."""
         if not self._api_token:
             raise RealtimeFeedError("no API token configured")
 
-        url = f"https://gtfspublic.metrarr.com/gtfs/public/tripupdates?api_token={self._api_token}"
         realtime: dict[str, dict[str, Any]] = {}
 
-        try:
-            async with session.get(url, timeout=15) as response:
-                if response.status != 200:
-                    raise RealtimeFeedError(f"HTTP {response.status}")
-                raw_bytes = await response.read()
-        except (asyncio.TimeoutError, TimeoutError) as ex:
-            raise RealtimeFeedError("request timed out") from ex
-        except aiohttp.ClientError as ex:
-            # aiohttp messages can include the request URL, which carries the token
-            raise RealtimeFeedError(
-                self._redact_token(f"{type(ex).__name__}: {ex}")
-            ) from ex
-
-        feed_cls = getattr(gtfs_realtime_pb2, "FeedMessage", None)
-        if feed_cls is None:
-            raise RuntimeError(
-                "gtfs_realtime_pb2.FeedMessage not found. "
-                "Install/upgrade gtfs-realtime-bindings."
-            )
-        feed = feed_cls()  # type: ignore[operator]
-        try:
-            feed.ParseFromString(raw_bytes)
-        except DecodeError as ex:
-            raise RealtimeFeedError(
-                "response was not a valid GTFS-realtime feed"
-            ) from ex
+        feed = await self._fetch_tripupdates_feed(session)
 
         ctx = self._ctx
         if ctx is None:
