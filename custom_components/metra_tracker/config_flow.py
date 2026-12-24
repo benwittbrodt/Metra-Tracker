@@ -28,6 +28,7 @@ from .utils import async_get_schedule_zip_path, _read_gtfs_table_sync
 _LOGGER = logging.getLogger(__name__)
 
 SECRETS_TOKEN_KEY = "metra_tracker_api_token"
+DEVELOPER_URL = "https://metra.com/developers"
 
 
 # ----------------------------
@@ -318,6 +319,7 @@ class MetraArrivalsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders={
                 "secrets_key": SECRETS_TOKEN_KEY,
                 "secrets_file": "secrets.yaml",
+                "developer_url": DEVELOPER_URL,
             },
         )
 
