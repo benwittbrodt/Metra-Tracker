@@ -252,8 +252,20 @@ class ScheduleCacheStatus:
     last_downloaded_utc: datetime | None
 
 
+# Every tracker shares one schedule.zip on disk, so only one may refresh it at a time.
+_SCHEDULE_ZIP_LOCK = asyncio.Lock()
+
+
 async def async_ensure_schedule_zip(
     hass: HomeAssistant, session: aiohttp.ClientSession, *, force: bool = False
+) -> ScheduleCacheStatus:
+    """Ensure schedule.zip is cached and fresh, one caller at a time."""
+    async with _SCHEDULE_ZIP_LOCK:
+        return await _async_ensure_schedule_zip(hass, session, force=force)
+
+
+async def _async_ensure_schedule_zip(
+    hass: HomeAssistant, session: aiohttp.ClientSession, *, force: bool
 ) -> ScheduleCacheStatus:
     """Ensure schedule.zip exists locally and is reasonably fresh.
 
