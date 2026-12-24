@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 import asyncio
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterable
 import csv
@@ -254,14 +255,36 @@ class ScheduleCacheStatus:
 
 # Every tracker shares one schedule.zip on disk, so only one may refresh it at a time.
 _SCHEDULE_ZIP_LOCK = asyncio.Lock()
+# (time, forced, result or error) of the last refresh, for callers already waiting.
+_LAST_ZIP_REFRESH: tuple[float, bool, ScheduleCacheStatus | Exception] | None = None
 
 
 async def async_ensure_schedule_zip(
     hass: HomeAssistant, session: aiohttp.ClientSession, *, force: bool = False
 ) -> ScheduleCacheStatus:
-    """Ensure schedule.zip is cached and fresh, one caller at a time."""
+    """Ensure schedule.zip is cached and fresh, one caller at a time.
+
+    A caller that waited for another refresh uses its outcome, good or bad, so
+    trackers don't queue up behind repeated slow downloads. A forced refresh
+    only accepts the outcome of another forced one.
+    """
+    global _LAST_ZIP_REFRESH  # noqa: PLW0603
+
+    asked = time.monotonic()
     async with _SCHEDULE_ZIP_LOCK:
-        return await _async_ensure_schedule_zip(hass, session, force=force)
+        last = _LAST_ZIP_REFRESH
+        if last is not None and last[0] >= asked and (last[1] or not force):
+            if isinstance(last[2], Exception):
+                raise RuntimeError(str(last[2])) from last[2]
+            return last[2]
+
+        try:
+            status = await _async_ensure_schedule_zip(hass, session, force=force)
+        except Exception as ex:
+            _LAST_ZIP_REFRESH = (time.monotonic(), force, ex)
+            raise
+        _LAST_ZIP_REFRESH = (time.monotonic(), force, status)
+        return status
 
 
 async def _async_ensure_schedule_zip(
