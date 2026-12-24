@@ -17,8 +17,9 @@ from datetime import datetime, timedelta, timezone
 import asyncio
 import json
 import logging
+import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 import csv
 import io
 import zipfile
@@ -29,18 +30,18 @@ from homeassistant.util.dt import utcnow
 
 _LOGGER = logging.getLogger(__name__)
 
-# Public static GTFS schedule zip (Metra)
+# Public static GTFS schedule zip (Metra). The gtfspublic.metrarr.com /raw/
+# paths now answer HTTP 200 with an HTML portal page, so every response is
+# validated before use and the schedules.metrarail.com host is always tried first.
 SCHEDULE_ZIP_URLS: tuple[str, ...] = (
-    # Commonly accessible static schedule host
     "https://schedules.metrarail.com/gtfs/schedule.zip",
-    # Alternative Metra API host path
     "https://gtfspublic.metrarr.com/gtfs/raw/schedule.zip",
 )
 
 # Lightweight marker that changes when schedule changes (Metra)
 PUBLISHED_TXT_URLS: tuple[str, ...] = (
-    "https://gtfspublic.metrarr.com/gtfs/raw/published.txt",
     "https://schedules.metrarail.com/gtfs/published.txt",
+    "https://gtfspublic.metrarr.com/gtfs/raw/published.txt",
 )
 
 _CACHE_DIRNAME = ".metra_tracker"
@@ -172,22 +173,46 @@ async def _async_save_meta(hass: HomeAssistant, meta: dict[str, Any]) -> None:
     )
 
 
+def _is_published_marker(text: str) -> bool:
+    """True for a real published.txt timestamp line, not an HTML error/portal page."""
+    return bool(text) and len(text) < 200 and "<" not in text
+
+
+def _is_zip(data: bytes) -> bool:
+    """True if data is a readable zip archive (not an HTML page served as 200)."""
+    return data[:4] == b"PK\x03\x04" and zipfile.is_zipfile(io.BytesIO(data))
+
+
+def _is_zip_file(path: Path) -> bool:
+    return zipfile.is_zipfile(path)
+
+
 async def _fetch_text_first(
-    session: aiohttp.ClientSession, urls: Iterable[str], timeout_s: int = 10
+    session: aiohttp.ClientSession,
+    urls: Iterable[str],
+    timeout_s: int = 10,
+    validate: Callable[[str], bool] | None = None,
 ) -> str | None:
     for url in urls:
         try:
             async with session.get(url, timeout=timeout_s) as resp:
                 if resp.status != 200:
                     continue
-                return (await resp.text()).strip()
+                text = (await resp.text()).strip()
         except Exception:  # noqa: BLE001
             continue
+        if validate is not None and not validate(text):
+            _LOGGER.debug("Ignoring unexpected response from %s", url)
+            continue
+        return text
     return None
 
 
 async def _download_bytes_first(
-    session: aiohttp.ClientSession, urls: Iterable[str], timeout_s: int = 30
+    session: aiohttp.ClientSession,
+    urls: Iterable[str],
+    timeout_s: int = 30,
+    validate: Callable[[bytes], bool] | None = None,
 ) -> bytes | None:
     for url in urls:
         try:
@@ -197,11 +222,27 @@ async def _download_bytes_first(
                         "Schedule download failed %s: HTTP %s", url, resp.status
                     )
                     continue
-                return await resp.read()
+                data = await resp.read()
         except Exception as e:  # noqa: BLE001
             _LOGGER.debug("Schedule download failed %s: %s", url, e)
             continue
+        if validate is not None and not validate(data):
+            _LOGGER.debug(
+                "Schedule download from %s was not a valid file (%s bytes)",
+                url,
+                len(data),
+            )
+            continue
+        return data
     return None
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    """Write via a temp file so a crash never leaves a half-written schedule.zip."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
 
 
 @dataclass(frozen=True)
@@ -212,13 +253,49 @@ class ScheduleCacheStatus:
     last_downloaded_utc: datetime | None
 
 
+# Every tracker shares one schedule.zip on disk, so only one may refresh it at a time.
+_SCHEDULE_ZIP_LOCK = asyncio.Lock()
+# (time, forced, result or error) of the last refresh, for callers already waiting.
+_LAST_ZIP_REFRESH: tuple[float, bool, ScheduleCacheStatus | Exception] | None = None
+
+
 async def async_ensure_schedule_zip(
-    hass: HomeAssistant, session: aiohttp.ClientSession
+    hass: HomeAssistant, session: aiohttp.ClientSession, *, force: bool = False
+) -> ScheduleCacheStatus:
+    """Ensure schedule.zip is cached and fresh, one caller at a time.
+
+    A caller that waited for another refresh uses its outcome, good or bad, so
+    trackers don't queue up behind repeated slow downloads. A forced refresh
+    only accepts the outcome of another forced one.
+    """
+    global _LAST_ZIP_REFRESH  # noqa: PLW0603
+
+    asked = time.monotonic()
+    async with _SCHEDULE_ZIP_LOCK:
+        last = _LAST_ZIP_REFRESH
+        if last is not None and last[0] >= asked and (last[1] or not force):
+            if isinstance(last[2], Exception):
+                raise RuntimeError(str(last[2])) from last[2]
+            return last[2]
+
+        try:
+            status = await _async_ensure_schedule_zip(hass, session, force=force)
+        except Exception as ex:
+            _LAST_ZIP_REFRESH = (time.monotonic(), force, ex)
+            raise
+        _LAST_ZIP_REFRESH = (time.monotonic(), force, status)
+        return status
+
+
+async def _async_ensure_schedule_zip(
+    hass: HomeAssistant, session: aiohttp.ClientSession, *, force: bool
 ) -> ScheduleCacheStatus:
     """Ensure schedule.zip exists locally and is reasonably fresh.
 
     This downloads the static schedule.zip and caches it on disk.
     It also checks published.txt (when reachable) to avoid unnecessary downloads.
+    force=True re-downloads now, e.g. when realtime trip_ids no longer match the
+    cached schedule after a Metra feed change.
 
     Returns status info useful for debugging.
     """
@@ -229,23 +306,42 @@ async def async_ensure_schedule_zip(
     last_checked = _parse_dt(meta.get("last_checked_utc"))
     last_downloaded = _parse_dt(meta.get("last_downloaded_utc"))
     cached_published = meta.get("published")
+    # Older versions could store an HTML page as the marker. Discard it and
+    # re-check now, so the next valid marker counts as a change.
+    had_bad_marker = isinstance(
+        cached_published, str
+    ) and not _is_published_marker(cached_published)
+    if had_bad_marker:
+        cached_published = None
+        last_checked = None
 
-    # If zip missing, we must download
-    needs_download = not zp.exists()
+    # If zip missing (or not a real zip), we must download
+    needs_download = force or not zp.exists()
+    if not needs_download and not await hass.async_add_executor_job(
+        _is_zip_file, zp
+    ):
+        _LOGGER.warning("Cached Metra schedule.zip is not a valid zip; re-downloading")
+        needs_download = True
 
     # If we haven't checked published.txt recently, check it
     published = cached_published
     if not needs_download and (
         last_checked is None or now_utc - last_checked > _PUBLISHED_CHECK_INTERVAL
     ):
-        published = await _fetch_text_first(session, PUBLISHED_TXT_URLS)
+        published = await _fetch_text_first(
+            session, PUBLISHED_TXT_URLS, validate=_is_published_marker
+        )
         meta["last_checked_utc"] = now_utc.isoformat()
         if published:
             meta["published"] = published
         await _async_save_meta(hass, meta)
 
+        if published and had_bad_marker:
+            _LOGGER.info("Replacing invalid cached schedule marker; refreshing schedule.zip")
+            needs_download = True
+
         # If published marker changed, re-download
-        if published and cached_published and published != cached_published:
+        elif published and cached_published and published != cached_published:
             _LOGGER.info(
                 "Metra schedule published marker changed (%s -> %s); refreshing schedule.zip",
                 cached_published,
@@ -263,7 +359,7 @@ async def async_ensure_schedule_zip(
         needs_download = True
 
     if needs_download:
-        data = await _download_bytes_first(session, SCHEDULE_ZIP_URLS)
+        data = await _download_bytes_first(session, SCHEDULE_ZIP_URLS, validate=_is_zip)
         if data is None:
             # Keep old cache if present
             if zp.exists():
@@ -277,15 +373,15 @@ async def async_ensure_schedule_zip(
                 )
 
         else:
-            d = _cache_dir(hass)
-            d.mkdir(parents=True, exist_ok=True)
-            await hass.async_add_executor_job(zp.write_bytes, data)
+            await hass.async_add_executor_job(_write_bytes_atomic, zp, data)
 
             # Update meta
             meta["last_downloaded_utc"] = now_utc.isoformat()
             meta["last_checked_utc"] = now_utc.isoformat()
             # Refresh published marker after download (best effort)
-            new_published = await _fetch_text_first(session, PUBLISHED_TXT_URLS)
+            new_published = await _fetch_text_first(
+                session, PUBLISHED_TXT_URLS, validate=_is_published_marker
+            )
             if new_published:
                 meta["published"] = new_published
                 published = new_published

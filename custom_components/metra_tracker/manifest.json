@@ -13,5 +13,5 @@
         "pytz",
         "gtfs-realtime-bindings==1.0.0"
     ],
-    "version": "1.6.1"
+    "version": "1.7.0"
 }
